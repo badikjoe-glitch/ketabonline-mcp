@@ -1,5 +1,5 @@
 /**
- * KetabOnline MCP Server v1.1
+ * KetabOnline MCP Server v1.2
  * ─────────────────────────────────────────────────────────────────────────────
  * Akses API publik ketabonline.com — perpustakaan digital Islam
  * API Base : https://backend.ketabonline.com/api/v2
@@ -12,6 +12,7 @@
  *   4. baca_kitab         → baca isi halaman kitab (konversi ke teks bersih)
  *   5. cari_pengarang     → cari pengarang berdasarkan nama
  *   6. info_pengarang     → biografi pengarang by ID
+ *   9. kitab_pengarang     → daftar kitab karya seorang pengarang
  *   7. daftar_kategori    → daftar kategori buku
  *   8. info_kategori      → detail kategori by ID
  */
@@ -37,22 +38,6 @@ function stripHtml(html = '') {
     .replace(/&quot;/g, '"')
     .replace(/\s{2,}/g, ' ')
     .trim();
-}
-
-// ─── Helper: format info buku singkat ────────────────────────────────────────
-function formatBookShort(b, i) {
-  const authors = (b.authors || []).map(a => a.name).join(', ') || '—';
-  const cats    = (b.categories || []).map(c => c.name).join(', ') || '—';
-  return [
-    `[${i}] 📖 ${b.title}`,
-    `    🆔 ID      : ${b.id}`,
-    `    ✍️  Pengarang: ${authors}`,
-    `    🗂️  Kategori : ${cats}`,
-    b.description ? `    📝 Deskripsi: ${stripHtml(b.description).slice(0, 150)}…` : null,
-    b.pages_count ? `    📄 Halaman  : ${b.pages_count}` : null,
-    b.source      ? `    📚 Sumber   : ${b.source}` : null,
-    `    🔗 URL      : https://ketabonline.com/ar/books/${b.id}`,
-  ].filter(Boolean).join('\n');
 }
 
 // ─── Helper: format info buku lengkap ────────────────────────────────────────
@@ -100,47 +85,56 @@ function normalisasi(t = '') {
     .replace(/ة/g, 'ه');
 }
 
+// ─── Helper: bantu pencarian judul ───────────────────────────────────────────
+const bersihkan = (t = '') => stripHtml(t.replace(/<\/?em>/g, ''));
+
+function pecahKata(t) {
+  return normalisasi(t)
+    .split(/[^\p{L}\p{N}]+/u)
+    .map(k => (k.length > 4 ? k.replace(/^ال/, '') : k))
+    .filter(k => k.length > 1);
+}
+
+function barisKitab(b) {
+  const pengarang = (b.authors || []).map(a => bersihkan(a.name)).join('، ') || '—';
+  const kategori = (b.categories || []).map(c => bersihkan(c.name)).join('، ') || '—';
+  return `- [ID ${b.id}] ${bersihkan(b.title)} | ${pengarang} | ${kategori}`;
+}
+
 // ─── Factory MCP server ───────────────────────────────────────────────────────
 function createMcpServer() {
-  const server = new McpServer({ name: 'ketabonline-mcp', version: '1.1.0' });
+  const server = new McpServer({ name: 'ketabonline-mcp', version: '1.2.0' });
 
   // ══════════════════════════════════════════════════════════════════════════
   // Tool 1: cari_kitab
   // ══════════════════════════════════════════════════════════════════════════
   server.registerTool('cari_kitab', {
     description:
-      'Cari buku/kitab di ketabonline.com berdasarkan judul atau kata kunci. ' +
-      'Database mencakup ribuan kitab Islam (fiqh, hadits, tafsir, aqidah, dll). ' +
-      'Mengembalikan daftar kitab beserta ID, pengarang, kategori, dan deskripsi singkat.',
+      'Cari kitab di ketabonline.com berdasarkan judul Arab. Judul yang paling cocok ditampilkan lebih dulu. ' +
+      'Bila tidak ketemu, coba 1-2 kata khas dari judul, atau cari_pengarang lalu kitab_pengarang.',
     inputSchema: z.object({
-      query: z.string().describe(
-        'Judul atau kata kunci pencarian dalam Arab atau Indonesia. ' +
-        'Contoh: موسوعة الفقه | الأربعون النووية | فتاوى ابن باز'
-      ),
-      limit: z.number().int().min(1).max(20).optional().default(10).describe(
-        'Jumlah hasil maksimal (default: 10, max: 20)'
-      ),
-      halaman: z.number().int().positive().optional().default(1).describe(
-        'Nomor halaman hasil (default: 1)'
-      ),
-      hanya_judul: z.boolean().optional().default(false).describe(
-        'true = cari di judul saja (lebih tepat). false = cari di semua field (default)'
-      ),
+      query: z.string().min(1).describe('Judul dalam huruf Arab. Contoh: كاشفة السجا | تحفة المريد'),
+      limit: z.number().int().min(1).max(20).optional().default(10).describe('Jumlah hasil (default: 10)'),
     }),
-  }, async ({ query, limit, halaman, hanya_judul }) => {
+  }, async ({ query, limit }) => {
     try {
-      const opts = { query, limit, page: halaman };
-      if (hanya_judul) opts.scope = 'titles';
+      const kata = pecahKata(query);
+      const books = (await getBooks({ query, scope: 'titles', limit: 50 })) || [];
+      const nilai = books
+        .map(b => {
+          const judul = pecahKata(bersihkan(b.title));
+          return { b, cocok: kata.filter(k => judul.includes(k)).length, panjang: judul.length };
+        })
+        .sort((x, y) => y.cocok - x.cocok || x.panjang - y.panjang);
 
-      const books = await getBooks(opts);
+      const penuh = nilai.filter(n => kata.length > 0 && n.cocok === kata.length);
+      const hasil = (penuh.length ? penuh : nilai.filter(n => n.cocok > 0)).slice(0, limit);
 
-      if (!books || books.length === 0) {
-        return { content: [{ type: 'text', text: `Tidak ada hasil untuk: "${query}"` }] };
+      if (hasil.length === 0) {
+        return { content: [{ type: 'text', text: `Tidak ada judul yang cocok dengan "${query}". Ini belum berarti kitabnya tidak ada: coba kata lain, atau cari_pengarang lalu kitab_pengarang.` }] };
       }
-
-      const header = `✅ ${books.length} kitab ditemukan untuk "${query}" (hal ${halaman}):\n\n`;
-      const body   = books.map((b, i) => formatBookShort(b, i + 1)).join('\n\n');
-      return { content: [{ type: 'text', text: header + body }] };
+      const judul = penuh.length ? `Judul yang cocok dengan "${query}":` : `Tidak ada judul yang memuat semua kata "${query}". Yang mendekati:`;
+      return { content: [{ type: 'text', text: `${judul}\n${hasil.map(({ b }) => barisKitab(b)).join('\n')}` }] };
     } catch (err) {
       return { content: [{ type: 'text', text: `❌ Error: ${err.message}` }] };
     }
@@ -282,14 +276,14 @@ function createMcpServer() {
       }
 
       const baris = authors.map((a, i) =>
-        `[${i+1}] ✍️  ${a.name}\n    🆔 ID: ${a.id} | 📚 Jumlah kitab: ${a.books_count || '—'}`
+        `[${i+1}] ✍️  ${bersihkan(a.name)}\n    🆔 ID: ${a.id} | 📚 Jumlah kitab: ${a.books_count || '—'}`
       ).join('\n\n');
 
       return {
         content: [{
           type: 'text',
           text: `✅ ${authors.length} pengarang ditemukan untuk "${query}":\n\n${baris}\n\n` +
-                `💡 Gunakan ID pengarang di tool info_pengarang atau cari_kitab.`,
+                `💡 Gunakan ID pengarang di tool kitab_pengarang atau info_pengarang.`,
         }],
       };
     } catch (err) {
@@ -324,6 +318,30 @@ function createMcpServer() {
           ].filter(Boolean).join('\n'),
         }],
       };
+    } catch (err) {
+      return { content: [{ type: 'text', text: `❌ Error: ${err.message}` }] };
+    }
+  });
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // Tool 9: kitab_pengarang
+  // ══════════════════════════════════════════════════════════════════════════
+  server.registerTool('kitab_pengarang', {
+    description: 'Tampilkan daftar kitab karya seorang pengarang. ID pengarang didapat dari cari_pengarang.',
+    inputSchema: z.object({
+      author_id: z.number().int().positive().describe('ID pengarang. Contoh: 2047 = نووي الجاوي'),
+      halaman: z.number().int().positive().optional().default(1).describe('Halaman hasil (default: 1)'),
+      limit: z.number().int().min(1).max(50).optional().default(30).describe('Jumlah kitab per halaman (default: 30)'),
+    }),
+  }, async ({ author_id, halaman, limit }) => {
+    try {
+      const books = ((await getBooks({ authors: author_id, limit, page: halaman })) || [])
+        .filter(b => (b.authors || []).some(a => a.id === author_id));
+      if (books.length === 0) {
+        return { content: [{ type: 'text', text: `Tidak ada kitab untuk pengarang ID ${author_id} di halaman ${halaman}.` }] };
+      }
+      const lanjut = books.length === limit ? `\n\nMungkin masih ada: panggil dengan halaman=${halaman + 1}.` : '';
+      return { content: [{ type: 'text', text: books.map(barisKitab).join('\n') + lanjut }] };
     } catch (err) {
       return { content: [{ type: 'text', text: `❌ Error: ${err.message}` }] };
     }
@@ -424,7 +442,7 @@ app.get('/', (_req, res) => {
   res.json({
     status:       'ok',
     service:      'KetabOnline MCP Server',
-    version:      '1.1.0',
+    version:      '1.2.0',
     mcp_endpoint: '/mcp',
     tools: [
       'cari_kitab',
@@ -433,6 +451,7 @@ app.get('/', (_req, res) => {
       'baca_kitab',
       'cari_pengarang',
       'info_pengarang',
+      'kitab_pengarang',
       'daftar_kategori',
       'info_kategori',
     ],
@@ -442,7 +461,7 @@ app.get('/', (_req, res) => {
 });
 
 app.listen(PORT, () => {
-  console.log(`✅ KetabOnline MCP Server v1.1 aktif di port ${PORT}`);
+  console.log(`✅ KetabOnline MCP Server v1.2 aktif di port ${PORT}`);
   console.log(`   Endpoint : http://localhost:${PORT}/mcp`);
-  console.log(`   Tools    : 8 tools`);
+  console.log(`   Tools    : 9 tools`);
 });
