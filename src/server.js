@@ -1,5 +1,5 @@
 /**
- * KetabOnline MCP Server v1.0
+ * KetabOnline MCP Server v1.1
  * ─────────────────────────────────────────────────────────────────────────────
  * Akses API publik ketabonline.com — perpustakaan digital Islam
  * API Base : https://backend.ketabonline.com/api/v2
@@ -21,7 +21,6 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { getBooks, getBookInfo, getBookContents, getBookIndex, flattenIndex, getAuthors, getAuthorInfo, getCategories, getCategoryInfo, htmlToMarkdown, splitPageFootnotes, removeFootnoteReferences } from 'ketab-online-sdk';
 import { z } from 'zod';
-import { randomUUID } from 'crypto';
 
 const app  = express();
 const PORT = process.env.PORT || 3000;
@@ -77,9 +76,33 @@ function formatBookFull(b) {
   ].filter(Boolean).join('\n');
 }
 
+// ─── Cache isi kitab (3 kitab terakhir) ──────────────────────────────────────
+const cacheKitab = new Map();
+
+function ambilKitab(id) {
+  let hasil = cacheKitab.get(id);
+  if (hasil) cacheKitab.delete(id);
+  else {
+    hasil = getBookContents(id);
+    hasil.catch(() => cacheKitab.delete(id));
+  }
+  cacheKitab.set(id, hasil);
+  if (cacheKitab.size > 3) cacheKitab.delete(cacheKitab.keys().next().value);
+  return hasil;
+}
+
+// ─── Helper: samakan tulisan Arab untuk pencarian ────────────────────────────
+function normalisasi(t = '') {
+  return t
+    .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
+    .replace(/[أإآ]/g, 'ا')
+    .replace(/ى/g, 'ي')
+    .replace(/ة/g, 'ه');
+}
+
 // ─── Factory MCP server ───────────────────────────────────────────────────────
 function createMcpServer() {
-  const server = new McpServer({ name: 'ketabonline-mcp', version: '1.0.0' });
+  const server = new McpServer({ name: 'ketabonline-mcp', version: '1.1.0' });
 
   // ══════════════════════════════════════════════════════════════════════════
   // Tool 1: cari_kitab
@@ -151,41 +174,30 @@ function createMcpServer() {
   // ══════════════════════════════════════════════════════════════════════════
   server.registerTool('daftar_isi_kitab', {
     description:
-      'Ambil daftar isi (TOC) dari sebuah kitab di ketabonline.com. ' +
-      'Menampilkan struktur bab/fasal beserta nomor halaman. ' +
-      'Gunakan sebelum baca_kitab untuk mengetahui struktur dan page_id yang dibutuhkan.',
+      'Cari di daftar isi sebuah kitab. Isi kata_kunci agar hasilnya sedikit dan hemat. ' +
+      'Setiap entri punya page_id untuk dipakai di baca_kitab.',
     inputSchema: z.object({
       book_id: z.number().int().positive().describe('ID kitab di ketabonline.com'),
-      juz: z.number().int().positive().optional().default(1).describe(
-        'Nomor juz/part (default: 1)'
-      ),
-      hierarki: z.boolean().optional().default(false).describe(
-        'true = tampilkan struktur bertingkat (bab > fasal > dll). false = daftar flat (default)'
-      ),
+      juz: z.number().int().positive().optional().default(1).describe('Nomor juz/part (default: 1)'),
+      kata_kunci: z.string().optional().describe('Saring judul bab, mis. الجائز (harakat dan bentuk hamzah diabaikan)'),
+      mulai: z.number().int().positive().optional().default(1).describe('Mulai dari hasil ke-berapa'),
+      limit: z.number().int().min(1).max(50).optional().default(25).describe('Jumlah entri (default: 25)'),
     }),
-  }, async ({ book_id, juz, hierarki }) => {
+  }, async ({ book_id, juz, kata_kunci, mulai, limit }) => {
     try {
-      
-      const index = await getBookIndex(book_id, { isRecursive: hierarki, part: juz });
+      const index = await getBookIndex(book_id, { part: juz });
+      let flat = flattenIndex(index || []);
+      if (kata_kunci) flat = flat.filter(e => normalisasi(e.title).includes(normalisasi(kata_kunci)));
+      const potongan = flat.slice(mulai - 1, mulai - 1 + limit);
 
-      if (!index || index.length === 0) {
-        return { content: [{ type: 'text', text: `Daftar isi kosong untuk kitab ID ${book_id} juz ${juz}` }] };
+      if (potongan.length === 0) {
+        return { content: [{ type: 'text', text: `Tidak ada entri untuk kitab ID ${book_id} juz ${juz}.` }] };
       }
 
-      const flat = hierarki ? flattenIndex(index) : index;
-
-      const baris = flat.map((e, i) => {
-        const indent = '  '.repeat(Math.max(0, (e.title_level || 1) - 1));
-        return `${indent}[${i+1}] ${e.title} — hal. ${e.page} (page_id: ${e.page_id || e.page})`;
-      }).join('\n');
-
-      return {
-        content: [{
-          type: 'text',
-          text: `📚 Daftar Isi Kitab ID ${book_id} | Juz ${juz} (${flat.length} entri):\n\n${baris}\n\n` +
-                `💡 Gunakan page_id di tool baca_kitab untuk membaca bagian tertentu.`,
-        }],
-      };
+      const baris = potongan.map(e => `- ${e.title} (page_id: ${e.page_id})`).join('\n');
+      const akhir = mulai - 1 + potongan.length;
+      const lanjut = akhir < flat.length ? `\n\nMasih ada lagi: panggil dengan mulai=${akhir + 1}.` : '';
+      return { content: [{ type: 'text', text: `Entri ${mulai}-${akhir} dari ${flat.length}:\n${baris}${lanjut}` }] };
     } catch (err) {
       return { content: [{ type: 'text', text: `❌ Error: ${err.message}` }] };
     }
@@ -196,69 +208,51 @@ function createMcpServer() {
   // ══════════════════════════════════════════════════════════════════════════
   server.registerTool('baca_kitab', {
     description:
-      'Baca isi halaman dari sebuah kitab di ketabonline.com. ' +
-      'Mengunduh data kitab dan menampilkan teks halaman tertentu dalam format bersih. ' +
-      'PERHATIAN: tool ini mengunduh seluruh data kitab (~beberapa MB), gunakan hanya untuk kitab kecil-sedang. ' +
-      'Untuk kitab besar (>500 halaman), pertimbangkan membaca bab spesifik via page_id dari daftar_isi_kitab.',
+      'Baca beberapa halaman kitab. Isi SALAH SATU: page_id (dari daftar_isi_kitab) ' +
+      'atau halaman (nomor halaman cetak, dengan juz bila kitab berjilid).',
     inputSchema: z.object({
       book_id: z.number().int().positive().describe('ID kitab di ketabonline.com'),
-      dari_halaman: z.number().int().positive().optional().default(1).describe(
-        'Nomor halaman pertama yang ingin dibaca (default: 1)'
-      ),
-      sampai_halaman: z.number().int().positive().optional().describe(
-        'Nomor halaman terakhir (opsional, default: dari_halaman + 4, max rentang 20 hal)'
-      ),
-      mode: z.enum(['penuh', 'ringkas']).optional().default('penuh').describe(
-        '"penuh" = teks lengkap per halaman. "ringkas" = 3 baris pertama per halaman (untuk navigasi cepat)'
-      ),
+      page_id: z.number().int().positive().optional().describe('page_id dari daftar_isi_kitab'),
+      halaman: z.number().int().positive().optional().describe('Nomor halaman cetak'),
+      juz: z.string().optional().describe('Nama juz/part, mis. "1" (dipakai bersama halaman)'),
+      jumlah: z.number().int().min(1).max(5).optional().default(2).describe('Jumlah halaman (default: 2)'),
+      catatan_kaki: z.boolean().optional().default(false).describe('true = sertakan catatan kaki'),
     }),
-  }, async ({ book_id, dari_halaman, sampai_halaman, mode }) => {
+  }, async ({ book_id, page_id, halaman, juz, jumlah, catatan_kaki }) => {
     try {
-      
-
-      const book    = await getBookContents(book_id);
-      const pages   = book.pages || [];
-
-      if (pages.length === 0) {
-        return { content: [{ type: 'text', text: `Tidak ada halaman dalam kitab ID ${book_id}` }] };
+      if (!page_id && !halaman) {
+        return { content: [{ type: 'text', text: 'Isi page_id atau halaman.' }] };
       }
+      const book  = await ambilKitab(book_id);
+      const pages = book.pages || [];
 
-      // Tentukan rentang halaman
-      const akhir  = sampai_halaman
-        ? Math.min(sampai_halaman, dari_halaman + (mode === 'ringkas' ? 49 : 19))
-        : dari_halaman + (mode === 'ringkas' ? 9 : 4);
-
-      const targetPages = pages.filter(p => p.page >= dari_halaman && p.page <= akhir);
-
-      if (targetPages.length === 0) {
-        return {
-          content: [{
-            type: 'text',
-            text: `Halaman ${dari_halaman}–${akhir} tidak ditemukan. ` +
-                  `Kitab ini memiliki ${pages.length} halaman (hal 1–${pages[pages.length-1]?.page || pages.length}).`,
-          }],
-        };
-      }
-
-      const header = `📖 ${book.title}\n` +
-                     `✍️  ${(book.authors||[]).map(a=>a.name).join(', ') || '—'}\n` +
-                     `📄 Hal ${dari_halaman}–${akhir} dari ${pages.length} halaman | ` +
-                     `Mode: ${mode}\n`;
-
-      const parts = targetPages.map(p => {
-        const [body] = splitPageFootnotes(p.content || '');
-        const clean  = removeFootnoteReferences(body);
-        const md     = htmlToMarkdown(clean);
-
-        if (mode === 'ringkas') {
-          const preview = md.split('\n').filter(l => l.trim()).slice(0, 3).join(' ').slice(0, 300);
-          return `[Hal ${p.page}] ${preview}…`;
+      let mulai;
+      if (page_id) {
+        mulai = pages.findIndex(p => p.id === page_id);
+      } else {
+        const cocok = pages
+          .map((p, i) => ({ p, i }))
+          .filter(({ p }) => p.page === halaman && (!juz || p.part?.name === juz));
+        const daftarJuz = [...new Set(cocok.map(({ p }) => p.part?.name))];
+        if (daftarJuz.length > 1) {
+          return { content: [{ type: 'text', text: `Halaman ${halaman} ada di beberapa juz: ${daftarJuz.join(', ')}. Isi parameter juz.` }] };
         }
-        return `${'─'.repeat(50)}\n📄 Halaman ${p.page}\n\n${md}`;
-      });
+        mulai = cocok.length ? cocok[0].i : -1;
+      }
 
-      const separator = mode === 'ringkas' ? '\n' : '\n\n';
-      return { content: [{ type: 'text', text: header + '\n' + parts.join(separator) }] };
+      if (mulai < 0) {
+        return { content: [{ type: 'text', text: 'Halaman tidak ditemukan. Coba daftar_isi_kitab, atau periksa nomor halaman dan juz.' }] };
+      }
+
+      const teks = pages.slice(mulai, mulai + jumlah).map(p => {
+        const [body, footer] = splitPageFootnotes(p.content || '');
+        const isi = htmlToMarkdown(catatan_kaki ? body : removeFootnoteReferences(body));
+        const kaki = catatan_kaki && footer ? `\n\n---\n${stripHtml(footer)}` : '';
+        const posisi = [p.part?.name ? `Juz ${p.part.name}` : null, `hal. ${p.page}`, `page_id ${p.id}`].filter(Boolean).join(', ');
+        return `[${posisi}]\n${isi}${kaki}`;
+      }).join('\n\n');
+
+      return { content: [{ type: 'text', text: `${book.title}\nhttps://ketabonline.com/ar/books/${book_id}\n\n${teks}` }] };
     } catch (err) {
       return { content: [{ type: 'text', text: `❌ Error: ${err.message}` }] };
     }
@@ -408,35 +402,29 @@ function createMcpServer() {
   return server;
 }
 
-// ─── Session management ───────────────────────────────────────────────────────
-const sessions = new Map();
-
-async function handleMcp(req, res) {
-  const sessionId = req.headers['mcp-session-id'] || randomUUID();
-  let transport   = sessions.get(sessionId);
-
-  if (!transport) {
-    const mcpServer = createMcpServer();
-    transport = new StreamableHTTPServerTransport({
-      sessionIdGenerator: () => sessionId,
-      onsessioninitialized: (id) => sessions.set(id, transport),
-    });
-    transport.onclose = () => sessions.delete(sessionId);
-    await mcpServer.connect(transport);
+// ─── Endpoint MCP (tanpa sesi, aman bila server tidur lalu bangun) ───────────
+app.post('/mcp', async (req, res) => {
+  const server = createMcpServer();
+  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+  res.on('close', () => { transport.close(); server.close(); });
+  try {
+    await server.connect(transport);
+    await transport.handleRequest(req, res, req.body);
+  } catch (err) {
+    console.error(err);
+    if (!res.headersSent) res.status(500).json({ jsonrpc: '2.0', error: { code: -32603, message: 'Internal error' }, id: null });
   }
+});
 
-  await transport.handleRequest(req, res, req.body);
-}
-
-app.post('/mcp', handleMcp);
-app.get('/mcp',  handleMcp);
-app.delete('/mcp', handleMcp);
+const tidakDidukung = (_req, res) => res.status(405).set('Allow', 'POST').end();
+app.get('/mcp', tidakDidukung);
+app.delete('/mcp', tidakDidukung);
 
 app.get('/', (_req, res) => {
   res.json({
     status:       'ok',
     service:      'KetabOnline MCP Server',
-    version:      '1.0.0',
+    version:      '1.1.0',
     mcp_endpoint: '/mcp',
     tools: [
       'cari_kitab',
@@ -450,12 +438,11 @@ app.get('/', (_req, res) => {
     ],
     sumber: 'https://ketabonline.com/ar',
     api:    'https://backend.ketabonline.com/api/v2',
-    active_sessions: sessions.size,
   });
 });
 
 app.listen(PORT, () => {
-  console.log(`✅ KetabOnline MCP Server v1.0 aktif di port ${PORT}`);
+  console.log(`✅ KetabOnline MCP Server v1.1 aktif di port ${PORT}`);
   console.log(`   Endpoint : http://localhost:${PORT}/mcp`);
   console.log(`   Tools    : 8 tools`);
 });
